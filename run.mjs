@@ -1,170 +1,259 @@
-// Fastest Phone Normalizer.
+// Fastest Phone Normalizer entry.
 //
-// Reads the one /input/<id>.in file, writes /output/<id>.out with one
-// line per input line: the E.164 form, or INVALID. The reading of a
-// line is exactly the competition's seven steps: drop a well-formed
-// extension tail, strip noise, take at most one international prefix
-// (+, 00 or 011; ten bare digits starting 2-9 are North American),
-// match a calling code from the 46-code table, drop one trunk 0 where
-// the table has one, then check the national number's length and first
-// digit (Italy keeps its 0; +1 starts 2-9).
+// One pass over the input bytes. Each line is scanned once: digits are
+// collected into a small reused array, noise characters are skipped, a
+// single leading '+' is noted, and the first letter or '#' starts the
+// extension tail, which is validated in place and dropped. The answer
+// line is written straight into a preallocated output buffer, so the
+// whole run builds no per-line strings.
 //
-// One pass over the input bytes, digits collected into a reused
-// buffer, answers written into a reused output buffer. No strings per
-// line, no regular expressions.
-import { readdirSync, readFileSync, writeFileSync } from "node:fs";
+// Calling-code table from the rules: for each code we store a bitmask of
+// the allowed national-number lengths (bit n set means length n is
+// allowed), plus flag bits above the mask: TRUNK (a single 0 after the
+// code is dropped), ITALY (+39 keeps a leading 0) and NANP (+1 national
+// numbers must start with 2-9). Two-digit codes live in T2 indexed by
+// the code itself, three-digit codes in T3.
+import { readFileSync, writeFileSync, readdirSync } from "node:fs";
 
-// Packed table entry: bits 6..11 = allowed national lengths,
-// bit 14 = Italy (leading 0 kept), bit 15 = trunk prefix 0.
-const T2 = new Int32Array(100); // two-digit calling codes, 0 = none
-const T3 = new Int32Array(1000); // three-digit calling codes
-const CODES2 = [
-  20, 34560, 27, 33280, 30, 1024, 31, 33280, 32, 33536, 33, 33280,
-  34, 512, 39, 20416, 40, 33280, 41, 33280, 44, 34304, 45, 256,
-  46, 33664, 47, 256, 48, 512, 49, 36800, 51, 33536, 52, 1024,
-  55, 35840, 56, 512, 60, 34560, 61, 33280, 64, 34560, 65, 256,
-  66, 33536, 81, 34304, 82, 34560, 84, 34304, 86, 35840, 90, 33792,
-  91, 33792, 92, 34304, 94, 33280,
-];
-const CODES3 = [
-  212, 33280, 234, 34048, 254, 33280, 351, 512, 353, 33664, 380, 33280,
-  420, 512, 852, 256, 886, 33536, 966, 33280, 971, 33536, 972, 33536,
-];
-for (let i = 0; i < CODES2.length; i += 2) T2[CODES2[i]] = CODES2[i + 1];
-for (let i = 0; i < CODES3.length; i += 2) {
-  T3[CODES3[i]] = CODES3[i + 1];
-  T2[(CODES3[i] / 10) | 0] = -2; // prefix of a three-digit code
+const TRUNK = 4096;
+const ITALY = 8192;
+const NANP = 16384;
+
+const T2 = new Uint16Array(100);
+const T3 = new Uint16Array(1000);
+
+// Two-digit calling codes.
+T2[20] = TRUNK | (1 << 8) | (1 << 9) | (1 << 10); // Egypt
+T2[27] = TRUNK | (1 << 9); // South Africa
+T2[30] = 1 << 10; // Greece
+T2[31] = TRUNK | (1 << 9); // Netherlands
+T2[32] = TRUNK | (1 << 8) | (1 << 9); // Belgium
+T2[33] = TRUNK | (1 << 9); // France
+T2[34] = 1 << 9; // Spain
+T2[39] = ITALY | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11); // Italy
+T2[40] = TRUNK | (1 << 9); // Romania
+T2[41] = TRUNK | (1 << 9); // Switzerland
+T2[44] = TRUNK | (1 << 9) | (1 << 10); // United Kingdom
+T2[45] = 1 << 8; // Denmark
+T2[46] = TRUNK | (1 << 7) | (1 << 8) | (1 << 9); // Sweden
+T2[47] = 1 << 8; // Norway
+T2[48] = 1 << 9; // Poland
+T2[49] = TRUNK | (1 << 6) | (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11); // Germany
+T2[51] = TRUNK | (1 << 8) | (1 << 9); // Peru
+T2[52] = 1 << 10; // Mexico
+T2[55] = TRUNK | (1 << 10) | (1 << 11); // Brazil
+T2[56] = 1 << 9; // Chile
+T2[60] = TRUNK | (1 << 8) | (1 << 9) | (1 << 10); // Malaysia
+T2[61] = TRUNK | (1 << 9); // Australia
+T2[64] = TRUNK | (1 << 8) | (1 << 9) | (1 << 10); // New Zealand
+T2[65] = 1 << 8; // Singapore
+T2[66] = TRUNK | (1 << 8) | (1 << 9); // Thailand
+T2[81] = TRUNK | (1 << 9) | (1 << 10); // Japan
+T2[82] = TRUNK | (1 << 8) | (1 << 9) | (1 << 10); // South Korea
+T2[84] = TRUNK | (1 << 9) | (1 << 10); // Vietnam
+T2[86] = TRUNK | (1 << 10) | (1 << 11); // China
+T2[90] = TRUNK | (1 << 10); // Turkey
+T2[91] = TRUNK | (1 << 10); // India
+T2[92] = TRUNK | (1 << 9) | (1 << 10); // Pakistan
+T2[94] = TRUNK | (1 << 9); // Sri Lanka
+
+// Three-digit calling codes.
+T3[212] = TRUNK | (1 << 9); // Morocco
+T3[234] = TRUNK | (1 << 8) | (1 << 10); // Nigeria: 8 or 10, never 9
+T3[254] = TRUNK | (1 << 9); // Kenya
+T3[351] = 1 << 9; // Portugal
+T3[353] = TRUNK | (1 << 7) | (1 << 8) | (1 << 9); // Ireland
+T3[380] = TRUNK | (1 << 9); // Ukraine
+T3[420] = 1 << 9; // Czechia
+T3[852] = 1 << 8; // Hong Kong
+T3[886] = TRUNK | (1 << 8) | (1 << 9); // Taiwan
+T3[966] = TRUNK | (1 << 9); // Saudi Arabia
+T3[971] = TRUNK | (1 << 8) | (1 << 9); // United Arab Emirates
+T3[972] = TRUNK | (1 << 8) | (1 << 9); // Israel
+
+// Byte classes for the scan: 2 is noise (tab, hyphen, dot, slash,
+// brackets; the space is checked before the table because it is the
+// commonest noise), 4 starts an extension tail (a letter or '#').
+// Everything else stays 0 and settles the line INVALID.
+const CLS = new Uint8Array(128);
+CLS[9] = CLS[45] = CLS[46] = CLS[47] = CLS[40] = CLS[41] = 2;
+for (let c = 65; c <= 90; c++) CLS[c] = CLS[c + 32] = 4;
+CLS[35] = 4;
+
+// The one file in the input directory is the test case; the answer goes
+// to the same name with .out in the output directory. The grader mounts
+// /input and /output; local grading hands the directories over through
+// the environment instead.
+const inDir = process.env.MAKEFUN_INPUT_DIR || "/input";
+const outDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
+let name = "";
+for (const entry of readdirSync(inDir)) {
+  if (entry.endsWith(".in")) { name = entry; break; }
 }
+const inp = readFileSync(inDir + "/" + name);
+const n = inp.length;
 
-const inputDir = process.env.MAKEFUN_INPUT_DIR || "/input";
-const outputDir = process.env.MAKEFUN_OUTPUT_DIR || "/output";
-const name = readdirSync(inputDir).find((f) => f.endsWith(".in"));
-const buf = readFileSync(inputDir + "/" + name);
-const n = buf.length;
+// Answers are never much longer than the input; the buffer still grows
+// on demand so a file of empty lines (1 byte in, 8 bytes out) is safe.
+let out = Buffer.allocUnsafe(n + (n >> 1) + 1024);
+let op = 0;
 
-let out = Buffer.allocUnsafe(n + (n >> 1) + 64);
-let o = 0;
-const digits = new Uint8Array(24);
-
+const dig = new Uint8Array(64); // digits of the current line, as values
 let pos = 0;
+
 while (pos < n) {
-  let lf = buf.indexOf(10, pos);
-  let next;
-  if (lf < 0) { lf = n; next = n; } else next = lf + 1;
-  let end = lf;
-  if (end > pos && lf < n && buf[end - 1] === 13) end--; // CR of CR LF
-
-  if (o + 24 > out.length) {
-    const grown = Buffer.allocUnsafe(out.length * 2 + 64);
-    out.copy(grown, 0, 0, o);
-    out = grown;
-  }
-
-  // Steps 1-2: scan the number part, collecting digits; a letter or
-  // '#' starts the extension tail, which must be well-formed.
   let dc = 0; // digit count
   let plus = 0;
   let bad = 0;
-  for (let i = pos; i < end; i++) {
-    const c = buf[i];
-    if (c >= 48 && c <= 57) {
-      if (dc < 24) digits[dc] = c;
-      dc++;
-      if (dc > 18) { bad = 1; break; } // longer than any valid form
+
+  // Scan one line, up to and including its LF.
+  while (pos < n) {
+    const c = inp[pos++];
+    if (c === 10) break; // LF ends the line
+    if (c >= 48 && c <= 57) { // digit
+      // Lines hold at most 64 characters, so dig never overflows; and
+      // no valid line has more than 17 digits (011 + code + trunk +
+      // 11-digit national number), so past that the line is settled
+      // INVALID and the rest of it can be skipped in one native scan.
+      dig[dc++] = c - 48;
+      if (dc > 17) {
+        bad = 1;
+        pos = inp.indexOf(10, pos);
+        pos = pos < 0 ? n : pos + 1;
+        break;
+      }
+    } else if (c === 32 || CLS[c] === 2) {
+      // Noise: space, tab, hyphen, dot, slash, brackets. Skipped.
     } else if (c === 43) { // '+'
-      if (plus || dc > 0) { bad = 1; break; }
+      if (plus || dc > 0) { // a second +, or one after a digit
+        bad = 1;
+        pos = inp.indexOf(10, pos);
+        pos = pos < 0 ? n : pos + 1;
+        break;
+      }
       plus = 1;
-    } else if (c === 32 || c === 9 || c === 45 || c === 46 ||
-               c === 47 || c === 40 || c === 41) {
-      // noise: space, tab, hyphen, dot, slash, brackets
-    } else if ((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 35) {
-      // Extension tail from i to end: marker, blanks, 1-6 digits, blanks.
-      let p;
-      if (c === 35) p = i + 1; // '#'
-      else if ((c | 32) === 120) p = i + 1; // 'x'
-      else if ((c | 32) === 101 && i + 2 < end &&
-               (buf[i + 1] | 32) === 120 && (buf[i + 2] | 32) === 116) {
-        // 'ext', 'ext.' or 'extension'
-        if (i + 8 < end &&
-            (buf[i + 3] | 32) === 101 && (buf[i + 4] | 32) === 110 &&
-            (buf[i + 5] | 32) === 115 && (buf[i + 6] | 32) === 105 &&
-            (buf[i + 7] | 32) === 111 && (buf[i + 8] | 32) === 110) {
-          p = i + 9;
-        } else if (i + 3 < end && buf[i + 3] === 46) p = i + 4;
-        else p = i + 3;
-      } else { bad = 1; break; }
-      while (p < end && (buf[p] === 32 || buf[p] === 9)) p++;
+    } else if (c === 13) { // CR is only the CR of a CR LF line end
+      if (pos < n && inp[pos] !== 10) {
+        bad = 1;
+        pos = inp.indexOf(10, pos);
+        pos = pos < 0 ? n : pos + 1;
+        break;
+      }
+    } else if (CLS[c] === 4) {
+      // First letter or '#': the rest of the line must be an extension
+      // tail -- marker, blanks, 1 to 6 digits, blanks, end of line.
+      let p = pos; // first byte after the letter we just consumed
+      const first = c | 32; // lowercase (letters only reach here, or #)
+      if (c === 35 || first === 120) {
+        // '#' or 'x' marker: nothing more to match.
+      } else if (first === 101 && (inp[p] | 32) === 120 && (inp[p + 1] | 32) === 116) {
+        p += 2; // consumed "ext" together with the leading 'e'
+        if (inp[p] === 46) {
+          p++; // "ext." marker
+        } else if ((inp[p] | 32) === 101 && (inp[p + 1] | 32) === 110 &&
+                   (inp[p + 2] | 32) === 115 && (inp[p + 3] | 32) === 105 &&
+                   (inp[p + 4] | 32) === 111 && (inp[p + 5] | 32) === 110) {
+          p += 6; // "extension" marker
+        }
+      } else {
+        bad = 1; // a letter that starts no marker
+        p = pos;
+      }
+      while (inp[p] === 32 || inp[p] === 9) p++;
       let extDigits = 0;
-      while (p < end && buf[p] >= 48 && buf[p] <= 57) { p++; extDigits++; }
-      if (extDigits < 1 || extDigits > 6) { bad = 1; break; }
-      while (p < end && (buf[p] === 32 || buf[p] === 9)) p++;
-      if (p !== end) bad = 1;
-      break; // the tail is not part of the number either way
-    } else { bad = 1; break; }
+      while (inp[p] >= 48 && inp[p] <= 57) { p++; extDigits++; }
+      if (extDigits < 1 || extDigits > 6) bad = 1;
+      while (inp[p] === 32 || inp[p] === 9) p++;
+      if (inp[p] === 13) p++; // allow the CR of a CR LF line end
+      if (p < n && inp[p] !== 10) bad = 1; // junk after the extension
+      // Skip whatever is left of this line.
+      pos = p;
+      while (pos < n && inp[pos] !== 10) pos++;
+      if (pos < n) pos++; // the LF itself
+      break;
+    } else {
+      // Any other character settles the line INVALID; skip its rest.
+      bad = 1;
+      pos = inp.indexOf(10, pos);
+      pos = pos < 0 ? n : pos + 1;
+      break;
+    }
   }
 
-  let start = -1; // index into digits where the calling code begins
-  let nanp = 0;
+  if (op + 24 > out.length) {
+    const bigger = Buffer.allocUnsafe(out.length * 2);
+    out.copy(bigger, 0, 0, op);
+    out = bigger;
+  }
+
+  // Decide the answer for this line.
+  let ok = 0;
+  let codeStart = 0; // index in dig where the calling code starts
+  let codeLen = 0;
+  let natStart = 0; // index in dig where the national number starts
+  let bareNanp = 0;
+
   if (!bad && dc > 0) {
-    // Step 3: international prefix.
-    if (plus) start = 0;
-    else if (digits[0] === 48) { // '0'
-      if (dc >= 2 && digits[1] === 48) start = 2; // 00
-      else if (dc >= 3 && digits[1] === 49 && digits[2] === 49) start = 3; // 011
-    } else if (dc === 10 && digits[0] >= 50) nanp = 1; // bare NANP
-    else start = 0;
-  }
+    if (plus) {
+      codeStart = 0;
+    } else if (dig[0] === 0) {
+      if (dc >= 2 && dig[1] === 0) codeStart = 2; // 00 prefix
+      else if (dc >= 3 && dig[1] === 1 && dig[2] === 1) codeStart = 3; // 011
+      else codeStart = -1; // trunk 0 with no country named
+    } else if (dc === 10 && dig[0] >= 2) {
+      bareNanp = 1; // ten bare digits starting 2-9: North American
+    } else {
+      codeStart = 0;
+    }
 
-  if (nanp) {
-    out[o++] = 43; out[o++] = 49; // "+1"
-    for (let i = 0; i < 10; i++) out[o++] = digits[i];
-    out[o++] = 10;
-  } else if (start >= 0) {
-    // Step 4: calling code.
-    const rem = dc - start;
-    let info = 0;
-    let codeLen = 0;
-    let isNanpCode = 0;
-    if (rem >= 1 && digits[start] === 49) { // '1'
-      info = 1 << 10;
-      codeLen = 1;
-      isNanpCode = 1;
-    } else if (rem >= 2) {
-      const two = (digits[start] - 48) * 10 + (digits[start + 1] - 48);
-      info = T2[two];
-      codeLen = 2;
-      if (info === -2) {
-        if (rem >= 3) {
-          info = T3[two * 10 + (digits[start + 2] - 48)];
-          codeLen = 3;
-        } else info = 0;
+    if (bareNanp) {
+      ok = 1;
+    } else if (codeStart >= 0) {
+      const rest = dc - codeStart;
+      let info = 0;
+      if (rest >= 1 && dig[codeStart] === 1) {
+        info = NANP | (1 << 10);
+        codeLen = 1;
+      } else if (rest >= 2 && (info = T2[dig[codeStart] * 10 + dig[codeStart + 1]])) {
+        codeLen = 2;
+      } else if (rest >= 3) {
+        info = T3[dig[codeStart] * 100 + dig[codeStart + 1] * 10 + dig[codeStart + 2]];
+        codeLen = 3;
+      }
+      if (info) {
+        natStart = codeStart + codeLen;
+        let natLen = dc - natStart;
+        // One trunk 0 after the calling code is dropped, where the
+        // table gives the country a trunk prefix.
+        if ((info & TRUNK) && natLen > 0 && dig[natStart] === 0) {
+          natStart++;
+          natLen--;
+        }
+        if (natLen <= 11 && ((info >> natLen) & 1) &&
+            (dig[natStart] !== 0 || (info & ITALY)) &&
+            (!(info & NANP) || dig[natStart] >= 2)) {
+          ok = 1;
+        }
       }
     }
-    let ns = start + codeLen; // national part begins here
-    // Step 5: one trunk 0.
-    if (info > 0 && (info & 32768) && ns < dc && digits[ns] === 48) ns++;
-    const natLen = dc - ns;
-    // Step 6: length and first digit.
-    if (info > 0 && natLen >= 6 && natLen <= 11 && (info & (1 << natLen)) &&
-        (isNanpCode ? digits[ns] >= 50
-                    : (info & 16384) !== 0 || digits[ns] !== 48)) {
-      out[o++] = 43; // '+'
-      for (let i = start; i < start + codeLen; i++) out[o++] = digits[i];
-      for (let i = ns; i < dc; i++) out[o++] = digits[i];
-      out[o++] = 10;
-    } else {
-      bad = 1;
-    }
-  } else {
-    bad = 1;
   }
 
-  if (bad) {
-    out[o++] = 73; out[o++] = 78; out[o++] = 86; out[o++] = 65;
-    out[o++] = 76; out[o++] = 73; out[o++] = 68; out[o++] = 10;
+  if (ok && bareNanp) {
+    out[op++] = 43; // '+'
+    out[op++] = 49; // '1'
+    for (let i = 0; i < 10; i++) out[op++] = 48 + dig[i];
+    out[op++] = 10;
+  } else if (ok) {
+    out[op++] = 43; // '+'
+    for (let i = codeStart; i < codeStart + codeLen; i++) out[op++] = 48 + dig[i];
+    for (let i = natStart; i < dc; i++) out[op++] = 48 + dig[i];
+    out[op++] = 10;
+  } else {
+    // "INVALID\n"
+    out[op++] = 73; out[op++] = 78; out[op++] = 86; out[op++] = 65;
+    out[op++] = 76; out[op++] = 73; out[op++] = 68; out[op++] = 10;
   }
-  pos = next;
 }
 
-writeFileSync(outputDir + "/" + name.slice(0, -3) + ".out",
-              out.subarray(0, o));
+const outName = name.endsWith(".in") ? name.slice(0, -3) + ".out" : name + ".out";
+writeFileSync(outDir + "/" + outName, out.subarray(0, op));
